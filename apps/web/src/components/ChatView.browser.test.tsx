@@ -2,6 +2,7 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
+  KeybindingsConfigError,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
   ProviderDriverKind,
@@ -17,7 +18,12 @@ import {
   type ProviderUploadFeedbackInput,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -1382,6 +1388,66 @@ it.each([
       expect.objectContaining({ type: "message.dispatch", threadId: thread.id, text }),
     ),
   );
+});
+
+it("retries an action conversion against saved settings while the stream is stale", async () => {
+  await page.viewport(1400, 900);
+  const thread = threadWithHistory("project-prompt-retry", 1);
+  const prompt = {
+    id: "review",
+    name: "Review the diff",
+    icon: "play",
+    prompt: "Review the diff.",
+  } as const;
+  using _environment = installFakeEnvironment([thread], { projectPrompts: [prompt] });
+  let settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    projectSettingsOverrides: { [PROJECT_ID]: { defaultProjectPrompts: [prompt] } },
+  });
+  using _settings = answerRpc(
+    WS_METHODS.serverUpdateSettings,
+    ({ patch }: { patch: ServerSettingsPatch }) => {
+      settings = applyServerSettingsPatch(settings, patch);
+      return Effect.succeed(settings);
+    },
+  );
+  using _shortcut = answerRpc(WS_METHODS.serverUpsertKeybinding, () =>
+    Effect.fail(
+      new KeybindingsConfigError({
+        configPath: "/test/keybindings.json",
+        detail: "Shortcut write failed.",
+      }),
+    ),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await page.getByRole("button", { name: "Script actions" }).click();
+  await page.getByRole("button", { name: "Edit Review the diff" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Command", exact: true }).click();
+  await dialog.getByRole("textbox", { name: "Command", exact: true }).fill("pnpm test");
+  await dialog.getByLabelText("Keybinding").click();
+  await userEvent.keyboard("{Alt>}r{/Alt}");
+  const save = () => dialog.element().querySelector("form")?.requestSubmit();
+  await act(save);
+  await expect.element(dialog.getByText(/Shortcut write failed/)).toBeVisible();
+  expect(settings.projectSettingsOverrides[PROJECT_ID]?.defaultProjectScripts).toHaveLength(1);
+
+  await dialog.getByRole("button", { name: "Prompt", exact: true }).click();
+  await dialog.getByLabelText("Keybinding").click();
+  await userEvent.keyboard("{Backspace}");
+  await act(save);
+  await expect.element(dialog).not.toBeInTheDocument();
+  const entry = settings.projectSettingsOverrides[PROJECT_ID];
+  expect(entry?.defaultProjectScripts).toEqual([]);
+  expect(entry?.defaultProjectPrompts).toEqual([prompt]);
 });
 
 async function renderRunningThread(name: string) {

@@ -280,6 +280,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
   const [isFocused, setIsFocused] = useState(false);
   const pendingPastedTextAttachmentCountRef = useRef(0);
   const pendingNativeImagePasteCountRef = useRef(0);
+  const loadingNativeImageCountRef = useRef(0);
   const [pendingNativeImageCount, setPendingNativeImageCount] = useState(0);
   const [pendingPastedTextAttachmentCount, setPendingPastedTextAttachmentCount] = useState(0);
   const settingsRoutePresentedRef = useRef(false);
@@ -613,6 +614,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
         draft.text,
         draft.attachments.length > 0 ||
           draft.context !== undefined ||
+          loadingNativeImageCountRef.current > 0 ||
           pendingNativeImagePasteCountRef.current > 0 ||
           pendingPastedTextAttachmentCountRef.current > 0 ||
           contextImports[composerDraftKey] === true,
@@ -634,6 +636,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       return (
         pendingPastedTextAttachmentCountRef.current === 0 &&
         pendingNativeImagePasteCountRef.current === 0 &&
+        loadingNativeImageCountRef.current === 0 &&
         draft.text === draftAtSend.text &&
         draft.attachments.length === draftAtSend.attachments.length &&
         draft.attachments.every(
@@ -991,9 +994,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                       setPendingNativeImageCount((count) => count - uris.length);
                     });
                   }}
-                  onPasteImagesPending={(delta) =>
-                    setPendingNativeImageCount((count) => count + delta)
-                  }
+                  onPasteImagesPending={(delta) => {
+                    loadingNativeImageCountRef.current += delta;
+                    setPendingNativeImageCount((count) => count + delta);
+                  }}
                   onPasteText={(paste) => {
                     if (isSubmissionLocked) return;
                     const insertPaste = () => {

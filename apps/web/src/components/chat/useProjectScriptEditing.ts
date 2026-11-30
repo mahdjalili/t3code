@@ -8,7 +8,7 @@ import type {
   EnvironmentId,
 } from "@t3tools/contracts";
 import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@t3tools/contracts";
-import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import type { ServerSettings, UnifiedSettings } from "@t3tools/contracts/settings";
 import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
@@ -52,11 +52,23 @@ export function useProjectScriptEditing(input: {
   const { environmentId, project, scripts, settings } = input;
   const allProjects = useProjects();
   const savingActions = useRef(false);
-  const savedCreation = useRef<{
+  const savedSettings = useRef<{
     environmentId: EnvironmentId;
-    projectId: ProjectId;
-    action: ProjectAction;
+    observed: ServerSettings | null;
+    saved: ServerSettings;
   } | null>(null);
+  const readObservedSettings = () =>
+    appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId))?.settings ?? null;
+  const readSettings = (observed: ServerSettings | null) => {
+    const previous = savedSettings.current;
+    return previous?.environmentId === environmentId && previous.observed === observed
+      ? previous.saved
+      : (observed ?? settings);
+  };
+  const readActions = (project: EnvironmentProject) => {
+    const current = readSettings(readObservedSettings());
+    return current === settings ? scripts : resolveProjectActions(current, project);
+  };
   const updateProjectScriptSettings = useAtomCommand(serverEnvironment.updateSettings, {
     reportFailure: false,
   });
@@ -75,6 +87,8 @@ export function useProjectScriptEditing(input: {
     onSettingsSaved?: () => void;
   }): Promise<AtomCommandResult<void, unknown>> => {
     const serverConfig = appAtomRegistry.get(serverEnvironment.configValueAtom(environmentId));
+    const observed = serverConfig?.settings ?? null;
+    const settings = readSettings(observed);
     const supportsPrompts = serverConfig?.environment.capabilities.projectPromptActions === true;
     if (!supportsPrompts && input.nextScripts.some((action) => "prompt" in action)) {
       return AsyncResult.failure(
@@ -108,26 +122,24 @@ export function useProjectScriptEditing(input: {
           command: input.keybindingCommand,
         })
       : null;
-    const updateResult = mapAtomCommandResult(
-      await updateProjectScriptSettings({
-        environmentId,
-        input: {
-          patch: projectActionsSettingsPatch({
-            settings,
-            projectId: input.projectId,
-            current: input.previousScripts,
-            next: input.nextScripts,
-            legacyProjectSettings:
-              serverConfig?.environment.capabilities.projectSettingsOverrides !== true,
-          }),
-        },
-      }),
-      () => undefined,
-    );
-    if (updateResult._tag === "Failure") {
-      return updateResult;
-    }
+    const saved = await updateProjectScriptSettings({
+      environmentId,
+      input: {
+        patch: projectActionsSettingsPatch({
+          settings,
+          projectId: input.projectId,
+          current: input.previousScripts,
+          next: input.nextScripts,
+          legacyProjectSettings:
+            serverConfig?.environment.capabilities.projectSettingsOverrides !== true,
+        }),
+      },
+    });
+    const updateResult = mapAtomCommandResult(saved, () => undefined);
+    if (saved._tag === "Failure") return updateResult;
 
+    // A shortcut write can fail before the settings stream publishes the saved action.
+    savedSettings.current = { environmentId, observed, saved: saved.value };
     input.onSettingsSaved?.();
     if (!changesKeybinding) return updateResult;
     if (!readEnvironmentScope(environmentId, AuthSettingsWriteScope)) {
@@ -219,6 +231,7 @@ export function useProjectScriptEditing(input: {
     if (!project) {
       return AsyncResult.success(undefined);
     }
+    const scripts = readActions(project);
     const nextId = nextProjectScriptId(input.name, [
       ...scripts.map((script) => script.id),
       ...projectScriptIdsInEnvironment(
@@ -239,36 +252,21 @@ export function useProjectScriptEditing(input: {
       keybinding: input.keybinding,
       keybindingCommand: commandForProjectScript(nextId),
       // The editor needs the ID even if writing the shortcut fails.
-      onSettingsSaved: () => {
-        savedCreation.current = { environmentId, projectId: project.id, action: nextScript };
-        onActionCreated?.(nextId);
-      },
+      onSettingsSaved: () => onActionCreated?.(nextId),
     });
   };
   const updateProjectScript = async (
     scriptId: string,
     input: NewProjectScriptInput,
-    retryingCreation = false,
   ): Promise<AtomCommandResult<void, unknown>> => {
     if (!project) {
       return AsyncResult.success(undefined);
     }
-    const created = savedCreation.current;
-    const pendingScript =
-      retryingCreation &&
-      created?.environmentId === environmentId &&
-      created.projectId === project.id &&
-      created.action.id === scriptId
-        ? created.action
-        : null;
-    const hasScript = scripts.some((script) => script.id === scriptId);
-    if (!hasScript && !pendingScript) {
+    const currentScripts = readActions(project);
+    if (!currentScripts.some((script) => script.id === scriptId)) {
       return AsyncResult.failure(Cause.fail(new Error(m(msg("Script not found.")))));
     }
-
     const updatedScript = buildProjectScript(scriptId, input);
-    // When the settings stream lags, diff against the previously saved kind to remove it on conversion.
-    const currentScripts = !hasScript && pendingScript ? [...scripts, pendingScript] : scripts;
     const nextScripts = currentScripts.map((script) =>
       script.id === scriptId ? updatedScript : releaseClaimedRoles(script, input),
     );
@@ -279,17 +277,6 @@ export function useProjectScriptEditing(input: {
       nextScripts,
       keybinding: input.keybinding,
       keybindingCommand: commandForProjectScript(scriptId),
-      ...(retryingCreation
-        ? {
-            onSettingsSaved: () => {
-              savedCreation.current = {
-                environmentId,
-                projectId: project.id,
-                action: updatedScript,
-              };
-            },
-          }
-        : {}),
     });
   };
   const deleteProjectScript = async (
@@ -298,6 +285,7 @@ export function useProjectScriptEditing(input: {
     if (!project) {
       return AsyncResult.success(undefined);
     }
+    const scripts = readActions(project);
     const nextScripts = scripts.filter((script) => script.id !== scriptId);
 
     const deletedName = scripts.find((s) => s.id === scriptId)?.name;

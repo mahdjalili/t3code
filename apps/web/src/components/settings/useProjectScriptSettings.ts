@@ -67,6 +67,13 @@ export function useProjectScriptSettings(
   const projects = useProjects();
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const savedSettings = useRef(
+    new Map<EnvironmentId, { observed: ServerSettings; saved: ServerSettings }>(),
+  );
+  const readSettings = (environmentId: EnvironmentId, observed: ServerSettings) => {
+    const previous = savedSettings.current.get(environmentId);
+    return previous?.observed === observed ? previous.saved : observed;
+  };
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, "project actions update");
   const upsertKeybinding = useAtomCommand(
     serverEnvironment.upsertKeybinding,
@@ -122,7 +129,8 @@ export function useProjectScriptSettings(
     keybinding: string | null | undefined,
     onSettingsSaved: (() => void) | undefined,
   ): Promise<AtomCommandResult<void, unknown>> {
-    for (const { environmentId, settings, keybindings, project } of targets) {
+    for (const { environmentId, settings: observed, keybindings, project } of targets) {
+      const settings = readSettings(environmentId, observed);
       const defaultActions = [
         ...settings.defaultProjectScripts,
         ...(settings.defaultProjectPrompts ?? []),
@@ -139,6 +147,7 @@ export function useProjectScriptSettings(
       if (Object.keys(patch).length > 0) {
         const result = await updateSettings({ environmentId, input: { patch } });
         if (result._tag === "Failure") return reportScriptFailure(result);
+        savedSettings.current.set(environmentId, { observed, saved: result.value });
       }
       onSettingsSaved?.();
       const changedIds = scriptId
@@ -206,7 +215,7 @@ export function useProjectScriptSettings(
       ...projects.flatMap((project) => project.scripts.map((script) => script.id)),
       ...targets.flatMap(({ settings, project, environmentId }) =>
         projectScriptIdsInEnvironment(
-          settings,
+          readSettings(environmentId, settings),
           project ? [project] : projects.filter((other) => other.environmentId === environmentId),
         ),
       ),

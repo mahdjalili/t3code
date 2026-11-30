@@ -630,6 +630,14 @@ export function installFakeEnvironment(
   if (options?.projectPrompts) {
     baseServerConfig = {
       ...baseServerConfig,
+      environment: {
+        ...baseServerConfig.environment,
+        capabilities: {
+          ...baseServerConfig.environment.capabilities,
+          projectSettingsOverrides: true,
+          projectPromptActions: true,
+        },
+      },
       settings: {
         ...baseServerConfig.settings,
         projectSettingsOverrides: {
