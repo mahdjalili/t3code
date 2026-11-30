@@ -9,13 +9,13 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
+  type ProjectAction,
   type ProjectId,
   type ProjectScript,
   type ResolvedKeybindingsConfig,
   type ServerSettings,
 } from "@t3tools/contracts";
-import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
-import { clearProjectSettingsOverrides } from "@t3tools/shared/projectSettings";
+import { resolveProjectActions } from "@t3tools/shared/projectScripts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
@@ -29,6 +29,8 @@ import {
   buildProjectScript,
   commandForProjectScript,
   nextProjectScriptId,
+  projectActionsSettingsPatch,
+  projectScriptIdsInEnvironment,
   releaseClaimedRoles,
 } from "../../projectScripts";
 import { useProjects } from "../../state/entities";
@@ -59,11 +61,19 @@ export function useProjectScriptSettings(
     settings: ServerSettings;
     keybindings: ResolvedKeybindingsConfig;
     project?: { id: ProjectId; scripts: readonly ProjectScript[] };
+    supportsPromptActions?: boolean;
   }[],
 ) {
   const projects = useProjects();
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const savedSettings = useRef(
+    new Map<EnvironmentId, { observed: ServerSettings; saved: ServerSettings }>(),
+  );
+  const readSettings = (environmentId: EnvironmentId, observed: ServerSettings) => {
+    const previous = savedSettings.current.get(environmentId);
+    return previous?.observed === observed ? previous.saved : observed;
+  };
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, "project actions update");
   const upsertKeybinding = useAtomCommand(
     serverEnvironment.upsertKeybinding,
@@ -75,7 +85,7 @@ export function useProjectScriptSettings(
   );
 
   async function persist(
-    transform: (current: readonly ProjectScript[]) => readonly ProjectScript[] | null,
+    transform: (current: readonly ProjectAction[]) => readonly ProjectAction[] | null,
     scriptId?: string,
     keybinding?: string | null,
     onSettingsSaved?: () => void,
@@ -114,38 +124,31 @@ export function useProjectScriptSettings(
   }
 
   async function writeTargets(
-    transform: (current: readonly ProjectScript[]) => readonly ProjectScript[] | null,
+    transform: (current: readonly ProjectAction[]) => readonly ProjectAction[] | null,
     scriptId: string | undefined,
     keybinding: string | null | undefined,
     onSettingsSaved: (() => void) | undefined,
   ): Promise<AtomCommandResult<void, unknown>> {
-    for (const { environmentId, settings, keybindings, project } of targets) {
-      const current = project
-        ? resolveProjectScripts(settings, project)
-        : settings.defaultProjectScripts;
+    for (const { environmentId, settings: observed, keybindings, project } of targets) {
+      const settings = readSettings(environmentId, observed);
+      const defaultActions = [
+        ...settings.defaultProjectScripts,
+        ...(settings.defaultProjectPrompts ?? []),
+      ];
+      const current = project ? resolveProjectActions(settings, project) : defaultActions;
       const nextScripts = transform(current);
-      const effectiveScripts = nextScripts ?? settings.defaultProjectScripts;
-      const result = await updateSettings({
-        environmentId,
-        input: {
-          patch: project
-            ? {
-                projectSettingsOverrides: {
-                  [project.id]:
-                    nextScripts === null
-                      ? clearProjectSettingsOverrides(settings, project.id, [
-                          "defaultProjectScripts",
-                        ])
-                      : {
-                          ...settings.projectSettingsOverrides[project.id],
-                          defaultProjectScripts: nextScripts,
-                        },
-                },
-              }
-            : { defaultProjectScripts: nextScripts ?? [] },
-        },
+      const effectiveScripts = nextScripts ?? (project ? defaultActions : []);
+      const patch = projectActionsSettingsPatch({
+        settings,
+        ...(project ? { projectId: project.id } : {}),
+        current,
+        next: nextScripts,
       });
-      if (result._tag === "Failure") return reportScriptFailure(result);
+      if (Object.keys(patch).length > 0) {
+        const result = await updateSettings({ environmentId, input: { patch } });
+        if (result._tag === "Failure") return reportScriptFailure(result);
+        savedSettings.current.set(environmentId, { observed, saved: result.value });
+      }
       onSettingsSaved?.();
       const changedIds = scriptId
         ? [scriptId]
@@ -164,17 +167,18 @@ export function useProjectScriptSettings(
         const next = decodeProjectScriptKeybindingRule({ keybinding, command });
         const retainedElsewhere =
           !nextScripts?.some((script) => script.id === id) &&
-          ((project && settings.defaultProjectScripts.some((script) => script.id === id)) ||
+          ((project && defaultActions.some((action) => action.id === id)) ||
             Object.entries(settings.projectSettingsOverrides).some(
               ([projectId, entry]) =>
                 projectId !== project?.id &&
-                entry.defaultProjectScripts?.some((script) => script.id === id),
+                (entry.defaultProjectScripts?.some((script) => script.id === id) ||
+                  entry.defaultProjectPrompts?.some((action) => action.id === id)),
             ) ||
             projects.some(
               (other) =>
                 other.environmentId === environmentId &&
                 other.id !== project?.id &&
-                (project ? resolveProjectScripts(settings, other) : other.scripts).some(
+                (project ? resolveProjectActions(settings, other) : other.scripts).some(
                   (script) => script.id === id,
                 ),
             ));
@@ -198,16 +202,22 @@ export function useProjectScriptSettings(
     onActionCreated?: (scriptId: string) => void,
     retryingCreation = false,
   ) {
+    if ("prompt" in input && targets.some((target) => !target.supportsPromptActions)) {
+      return Promise.resolve(
+        reportScriptFailure(
+          AsyncResult.failure(
+            Cause.fail(new Error(m(msg("Update this environment to save prompt actions.")))),
+          ),
+        ),
+      );
+    }
     const existingIds = [
       ...projects.flatMap((project) => project.scripts.map((script) => script.id)),
-      ...targets.flatMap(({ settings, project }) =>
-        [
-          ...settings.defaultProjectScripts,
-          ...Object.values(settings.projectSettingsOverrides).flatMap(
-            (entry) => entry.defaultProjectScripts ?? [],
-          ),
-          ...(project?.scripts ?? []),
-        ].map((script) => script.id),
+      ...targets.flatMap(({ settings, project, environmentId }) =>
+        projectScriptIdsInEnvironment(
+          readSettings(environmentId, settings),
+          project ? [project] : projects.filter((other) => other.environmentId === environmentId),
+        ),
       ),
     ];
     const id = scriptId ?? nextProjectScriptId(input.name, existingIds);

@@ -2,6 +2,7 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
+  KeybindingsConfigError,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
   ProviderDriverKind,
@@ -17,7 +18,12 @@ import {
   type ProviderUploadFeedbackInput,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -30,6 +36,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
+import { openCommandPalette } from "~/commandPaletteBus";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -1326,6 +1333,121 @@ it("a new thread on a branch with changes opens them from thread details", async
   await changesRow.click();
   // The panel reads the draft's checkout; without one it asks for a thread instead.
   await expect.element(page.getByText("Loading changes...")).toBeVisible();
+});
+
+it.each([
+  { draft: "", entry: "thread details" },
+  { draft: "Focus on changes to login.", entry: "command palette" },
+])("uses a saved project prompt from $entry", async ({ draft, entry }) => {
+  await page.viewport(1400, 900);
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = threadWithHistory("project-prompt", 1);
+  const prompt = "Review the diff. Call out regressions.";
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    projectPrompts: [{ id: "review", name: "Review the diff", icon: "play", prompt }],
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+
+  const editor = page.getByTestId("composer-editor");
+  const text = draft ? `${draft}\n\n${prompt}` : prompt;
+  if (entry === "command palette") {
+    await editor.click();
+    await insertText(draft);
+    await act(() => openCommandPalette({ query: "Review the diff" }));
+    await page.getByRole("option", { name: /Review the diff/ }).click();
+    await vi.waitFor(() =>
+      expect(
+        useComposerDraftStore.getState().getComposerDraft(scopeThreadRef(ENVIRONMENT_ID, thread.id))
+          ?.prompt,
+      ).toBe(text),
+    );
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual(
+      [],
+    );
+    await editor.click();
+    await userEvent.keyboard("{Enter}");
+  } else {
+    await page.getByRole("button", { name: "Use Review the diff" }).click();
+  }
+
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ type: "message.dispatch", threadId: thread.id, text }),
+    ),
+  );
+});
+
+it("retries an action conversion against saved settings while the stream is stale", async () => {
+  await page.viewport(1400, 900);
+  const thread = threadWithHistory("project-prompt-retry", 1);
+  const prompt = {
+    id: "review",
+    name: "Review the diff",
+    icon: "play",
+    prompt: "Review the diff.",
+  } as const;
+  using _environment = installFakeEnvironment([thread], { projectPrompts: [prompt] });
+  let settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+    projectSettingsOverrides: { [PROJECT_ID]: { defaultProjectPrompts: [prompt] } },
+  });
+  using _settings = answerRpc(
+    WS_METHODS.serverUpdateSettings,
+    ({ patch }: { patch: ServerSettingsPatch }) => {
+      settings = applyServerSettingsPatch(settings, patch);
+      return Effect.succeed(settings);
+    },
+  );
+  using _shortcut = answerRpc(WS_METHODS.serverUpsertKeybinding, () =>
+    Effect.fail(
+      new KeybindingsConfigError({
+        configPath: "/test/keybindings.json",
+        detail: "Shortcut write failed.",
+      }),
+    ),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await page.getByRole("button", { name: "Script actions" }).click();
+  await page.getByRole("button", { name: "Edit Review the diff" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Command", exact: true }).click();
+  await dialog.getByRole("textbox", { name: "Command", exact: true }).fill("pnpm test");
+  await dialog.getByLabelText("Keybinding").click();
+  await userEvent.keyboard("{Alt>}r{/Alt}");
+  const save = () => dialog.element().querySelector("form")?.requestSubmit();
+  await act(save);
+  await expect.element(dialog.getByText(/Shortcut write failed/)).toBeVisible();
+  expect(settings.projectSettingsOverrides[PROJECT_ID]?.defaultProjectScripts).toHaveLength(1);
+
+  await dialog.getByRole("button", { name: "Prompt", exact: true }).click();
+  await dialog.getByLabelText("Keybinding").click();
+  await userEvent.keyboard("{Backspace}");
+  await act(save);
+  await expect.element(dialog).not.toBeInTheDocument();
+  const entry = settings.projectSettingsOverrides[PROJECT_ID];
+  expect(entry?.defaultProjectScripts).toEqual([]);
+  expect(entry?.defaultProjectPrompts).toEqual([prompt]);
 });
 
 async function renderRunningThread(name: string) {
